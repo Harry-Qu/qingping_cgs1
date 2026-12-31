@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from custom_components.qingping_cgs1 import sensor
 from custom_components.qingping_cgs1.const import DOMAIN
 from custom_components.qingping_cgs1.sensor import (
     REALTIME_LIVE_WINDOW,
@@ -85,11 +86,11 @@ def test_empty_or_invalid_batch():
 
 
 @pytest.fixture
-async def cgs2(hass):
-    """Set up a CGS2 sensor platform and return (send_message, sensors, publish)."""
+async def cgs2(hass, request):
+    """Set up the JSON platform, defaulting to CGS2."""
     entry = MagicMock()
     entry.entry_id = "cgs2_entry"
-    entry.data = {"mac": "582D34705CDD", "name": "Air Monitor", "model": "CGS2"}
+    entry.data = {"mac": "582D34705CDD", "name": "Air Monitor", "model": getattr(request, "param", "CGS2")}
     entry.options = {}
     coordinator = MagicMock()
     coordinator.data = {}
@@ -196,3 +197,145 @@ async def test_skips_unrequested_or_invalid_ack(cgs2, message):
     send, _, publish = cgs2
     send({**message, "sensorData": [_co2(700, NOW - 60)]})
     publish.assert_not_called()
+
+
+@pytest.mark.parametrize("expected_lingering_tasks", [True])
+@pytest.mark.parametrize("kind", ["12", "17"])
+async def test_invalid_measurements_are_unavailable_then_recover(cgs2, kind):
+    """Validate each reading independently, including the batch live fallback."""
+    send, sensors, _ = cgs2
+    good = {
+        "temperature": -3.5, "humidity": 70, "co2": 700, "pm25": 0,
+        "pm10": 15, "noise": 46, "tvoc_index": 50,
+    }
+
+    def report(values):
+        send({"type": kind, "sensorData": [{"timestamp": int(time.time()), **values}]})
+
+    report(good)
+    assert all(sensors[key].available for key in good)
+    report({
+        "temperature": {"status": 0, "value": 99999},
+        "humidity": "99999.0",
+        "co2": {"value": 99999},
+        "pm25": 99999,
+        "pm10": {"value": 99999},
+        "noise": 99999.0,
+        "tvoc_index": {"value": "99999"},
+        "battery": {"status": 1, "value": 100},
+    })
+    for key in good:
+        assert not sensors[key].available
+        assert sensors[key].native_value is None
+    assert sensors["battery"].available
+    assert sensors["battery"].native_value == 100
+
+    report(good)
+    for key, value in good.items():
+        assert sensors[key].available
+        assert sensors[key].native_value == value
+
+
+@pytest.mark.parametrize("expected_lingering_tasks", [True])
+@pytest.mark.parametrize("status", [1, 2, 3, 4])
+async def test_sensor_status_is_not_battery_status(cgs2, status):
+    send, sensors, _ = cgs2
+    send({"type": 12, "sensorData": [{
+        "humidity": {"value": 62, "status": status},
+        "battery": {"value": 98, "status": 2},
+        "pm25": {"value": 0, "status": 0},
+        "co2": 800,
+    }]})
+    assert not sensors["humidity"].available
+    assert sensors["battery"].native_value == 98
+    assert sensors["pm25"].native_value == 0
+    assert sensors["co2"].native_value == 800
+
+
+@pytest.mark.parametrize("expected_lingering_tasks", [True])
+async def test_mixed_history_filters_per_reading_and_keeps_ack(hass, cgs2):
+    send, sensors, publish = cgs2
+    for key in ("temperature", "humidity", "pm25", "co2"):
+        sensors[key].entity_id = f"sensor.test_{key}"
+    now = int(time.time())
+    send({"type": "17", "id": 55, "need_ack": 1, "sensorData": [
+        {"timestamp": now - 60, "co2": 399, "temperature": -1, "pm10": 1000,
+         "pm25": {"status": 3, "value": 12}, "humidity": {"value": "NaN"}},
+        {"timestamp": now - 30, "co2": None, "temperature": "bad", "humidity": float("inf")},
+        {"timestamp": now, "co2": "725", "temperature": 99999, "pm25": 0, "humidity": 65},
+    ]})
+    await hass.async_block_till_done()
+    expected = [
+        {"timestamp": now - 60, "temperature": -1.0},
+        {"timestamp": now, "co2": 725.0, "pm25": 0.0, "humidity": 65.0},
+    ]
+    sensor._import_batch_statistics.assert_awaited_once()
+    sensor._write_batch_to_influxdb.assert_awaited_once()
+    assert sensor._import_batch_statistics.await_args.args[3] == expected
+    assert sensor._write_batch_to_influxdb.await_args.args[1] == expected
+    assert set(sensor._import_batch_statistics.await_args.args[4]) == {
+        "co2", "temperature", "pm25", "humidity",
+    }
+    assert sensors["co2"].native_value == 725
+    assert not sensors["temperature"].available
+    publish.assert_awaited_once()
+    assert json.loads(publish.await_args.args[2])["ack_id"] == 55
+
+
+@pytest.mark.parametrize("expected_lingering_tasks", [True])
+async def test_invalid_history_still_acknowledged_without_export(hass, cgs2):
+    send, sensors, publish = cgs2
+    send({"type": 12, "sensorData": [{"co2": 712}]})
+    send({"type": 17, "id": 56, "need_ack": 1, "sensorData": [
+        {"timestamp": int(time.time()) - 10, "temperature": True,
+         "humidity": 100, "co2": 10000, "pm10": -1, "pm25": "inf"},
+    ]})
+    await hass.async_block_till_done()
+    sensor._import_batch_statistics.assert_not_called()
+    sensor._write_batch_to_influxdb.assert_not_called()
+    assert sensors["co2"].available and sensors["co2"].native_value == 712
+    publish.assert_awaited_once()
+    assert json.loads(publish.await_args.args[2])["ack_id"] == 56
+
+
+@pytest.mark.parametrize("key,low,high", [
+    ("temperature", -10, 60),
+    ("humidity", 0, 99),
+    ("co2", 400, 9999),
+    ("pm25", 0, 999),
+    ("pm10", 0, 999),
+    ("tvoc_index", 0, 500),
+    ("noise", 36, 95),
+])
+def test_cgs2_inclusive_ranges_before_rounding(key, low, high):
+    limits = sensor._JSON_RANGES["CGS2"][key]
+    for value in (low, high):
+        assert sensor._json_reading({"value": value, "status": 0}, limits) == value
+    for value in (low - 0.01, high + 0.01):
+        assert sensor._json_reading(str(value), limits) is None
+
+
+@pytest.mark.parametrize("expected_lingering_tasks", [True])
+@pytest.mark.parametrize("cgs2", ["CGS1", "CGDN1"], indirect=True)
+async def test_other_models_do_not_inherit_cgs2_limits(cgs2):
+    send, sensors, _ = cgs2
+    values = {"temperature": -11, "humidity": 100, "co2": 399, "pm25": 1000}
+    send({"type": 12, "sensorData": [values]})
+    for key, value in values.items():
+        assert sensors[key].native_value == value
+    send({"type": 12, "sensorData": [{"pm25": {"value": 99999}}]})
+    assert not sensors["pm25"].available
+
+
+@pytest.mark.parametrize("expected_lingering_tasks", [True])
+async def test_cgs2_etvoc_checks_converted_concentration(cgs2):
+    send, sensors, _ = cgs2
+    voc = sensors["tvoc_index"]
+    voc.coordinator.data["etvoc_unit"] = "mg/m³"
+    send({"type": 12, "sensorData": [{"tvoc_index": 500}]})
+    assert not voc.available and voc.native_value is None
+    send({"type": 12, "sensorData": [{"tvoc_index": 50}]})
+    assert voc.available and 0.005 <= voc.native_value <= 9.999
+    voc.coordinator.data["etvoc_unit"] = "index"
+    send({"type": 12, "sensorData": [{"tvoc_index": 500}]})
+    assert voc.available and voc.native_value == 500

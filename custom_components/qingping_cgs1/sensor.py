@@ -368,6 +368,50 @@ REALTIME_LIVE_WINDOW = OFFLINE_TIMEOUT_REALTIME
 MAX_FUTURE_SKEW = 300
 
 
+# The JSON history exporter supports these measurements and original units.
+_JSON_HISTORY_SENSORS = {
+    SENSOR_TEMPERATURE: ("Temperature", "°C"),
+    SENSOR_HUMIDITY: ("Humidity", "%"),
+    SENSOR_CO2: ("CO2", "ppm"),
+    SENSOR_PM25: ("PM2.5", "µg/m³"),
+    SENSOR_PM10: ("PM10", "µg/m³"),
+    SENSOR_TVOC: ("TVOC", "ppb"),
+}
+
+
+# Inclusive limits in the device's MQTT units, before rounding or conversion.
+# https://www.qingping.co/air-monitor-2/specifications/
+_JSON_RANGES = {
+    "CGS2": {
+        SENSOR_TEMPERATURE: (-10, 60),
+        SENSOR_HUMIDITY: (0, 99),
+        SENSOR_CO2: (400, 9999),
+        SENSOR_PM25: (0, 999),
+        SENSOR_PM10: (0, 999),
+        SENSOR_ETVOC: (0, 500),
+        SENSOR_NOISE: (36, 95),
+    },
+}
+_CGS2_ETVOC_MG_M3 = (0.005, 9.999)
+
+
+def _json_reading(reading: object, limits: tuple[float, float] | None) -> object:
+    """Extract one measurement, applying only the model's documented limits."""
+    if isinstance(reading, dict):
+        if limits is not None and reading.get("status", 0) not in (0, "0"):
+            return None
+        reading = reading.get("value")
+    if limits is None:
+        return reading
+    if isinstance(reading, bool) or not isinstance(reading, (int, float, str)):
+        return None
+    try:
+        value = float(reading)
+    except (ValueError, OverflowError):
+        return None
+    return value if limits[0] <= value <= limits[1] else None
+
+
 def _json_point_timestamp(point: dict) -> int:
     """Return the device timestamp of a JSON sensorData point, or 0 if absent."""
     ts_data = point.get("timestamp")
@@ -580,6 +624,38 @@ async def async_setup_entry(
     # HA time of the last real-time (type 12) sensor message for this device.
     live_state = {"last_realtime_rx": 0.0}
 
+    measurements = [s for s in sensors if isinstance(s, QingpingDeviceSensor)]
+    ranges = _JSON_RANGES.get(model, {})
+
+    @callback
+    def _update_json_sensors(data: dict, *, realtime: bool) -> None:
+        """Apply a real-time report or the latest eligible history point."""
+        battery = data.get(SENSOR_BATTERY)
+        status = battery.get("status") if isinstance(battery, dict) else None
+        if status is not None and battery_state.hass:
+            battery_state.update_battery_state(status)
+
+        for sensor in measurements:
+            key = sensor._sensor_type
+            if not sensor.hass or key not in data:
+                continue
+            reading = data[key]
+            value = _json_reading(reading, ranges.get(key))
+            if value is None:
+                if key in ranges:
+                    sensor.set_unavailable()
+                continue
+            # Keep the existing real-time PM error marker on other models.
+            if (
+                realtime and key in (SENSOR_PM10, SENSOR_PM25)
+                and isinstance(reading, dict) and value == 99999
+            ):
+                sensor.set_unavailable()
+                continue
+            sensor.update_from_latest_data(value)
+            if key == SENSOR_BATTERY and status is not None:
+                sensor.update_battery_charging(status == 1)
+
     @callback
     def message_received(message):
         """Handle new MQTT messages."""
@@ -677,85 +753,47 @@ async def async_setup_entry(
                         "live values come from real-time data",
                         mac,
                     )
-                    latest = {}  # nothing below updates entity state
-                battery_charging = None
-                battery_status = None
-                if SENSOR_BATTERY in latest:
-                    battery_data = latest[SENSOR_BATTERY]
-                    if isinstance(battery_data, dict):
-                        battery_status = battery_data.get("status")
-                        if battery_status is not None:
-                            battery_charging = (battery_status == 1)
-
-                if battery_status is not None and battery_state.hass:
-                    battery_state.update_battery_state(battery_status)
-
-                for sensor in sensors[5:]:
-                    if not sensor.hass:
-                        continue
-                    if sensor._sensor_type in latest:
-                        s_data = latest[sensor._sensor_type]
-                        if isinstance(s_data, dict):
-                            value = s_data.get("value")
-                            if value is not None:
-                                sensor.update_from_latest_data(value)
-                                if sensor._sensor_type == SENSOR_BATTERY and battery_charging is not None:
-                                    sensor.update_battery_charging(battery_charging)
-                        elif s_data is not None:
-                            sensor.update_from_latest_data(s_data)
+                else:
+                    _update_json_sensors(latest, realtime=False)
 
                 batch_points = []
+                sensor_map = {}
                 for item in sensor_data:
                     if not isinstance(item, dict):
                         continue
-                    point = {}
                     ts = _json_point_timestamp(item)
                     if ts == 0:
                         continue
-                    point["timestamp"] = ts
-                    for key in ["temperature", "humidity", "co2", "pm25", "pm10", "tvoc"]:
-                        if key in item:
-                            s_data = item[key]
-                            if isinstance(s_data, dict):
-                                val = s_data.get("value")
-                                if val is not None:
-                                    point[key] = float(val)
-                            elif s_data is not None:
-                                point[key] = float(s_data)
-                    batch_points.append(point)
+                    point = {}
+                    for key, metadata in _JSON_HISTORY_SENSORS.items():
+                        if key not in item:
+                            continue
+                        value = _json_reading(item[key], ranges.get(key))
+                        if value is not None:
+                            point[key] = float(value)
+                            sensor_map[key] = metadata
+                    if point:
+                        batch_points.append({"timestamp": ts, **point})
 
                 if batch_points:
-                    sensor_map = {}
-                    sample = batch_points[0]
-                    if "temperature" in sample:
-                        sensor_map["temperature"] = ("Temperature", "°C")
-                    if "humidity" in sample:
-                        sensor_map["humidity"] = ("Humidity", "%")
-                    if "co2" in sample:
-                        sensor_map["co2"] = ("CO2", "ppm")
-                    if "pm25" in sample:
-                        sensor_map["pm25"] = ("PM2.5", "µg/m³")
-                    if "pm10" in sample:
-                        sensor_map["pm10"] = ("PM10", "µg/m³")
-                    if "tvoc" in sample:
-                        sensor_map["tvoc"] = ("TVOC", "ppb")
-                    if sensor_map:
-                        hass.async_create_task(
-                            _import_batch_statistics(
-                                hass, mac, name, batch_points, sensor_map,
-                            )
+                    hass.async_create_task(
+                        _import_batch_statistics(
+                            hass, mac, name, batch_points, sensor_map,
                         )
-                        # Also write to InfluxDB with original timestamps
-                        # Use sensor's actual unit as measurement name to match HA's InfluxDB format
-                        entity_id_map = {
-                            s._sensor_type: (s.entity_id, s._attr_native_unit_of_measurement or sensor_map[s._sensor_type][1])
-                            for s in sensors[4:]
-                            if hasattr(s, '_sensor_type') and s.entity_id and s._sensor_type in sensor_map
-                        }
-                        if entity_id_map:
-                            hass.async_create_task(
-                                _write_batch_to_influxdb(hass, batch_points, entity_id_map)
-                            )
+                    )
+                    # Export the same validated measurements with their original timestamps.
+                    entity_id_map = {
+                        s._sensor_type: (
+                            s.entity_id,
+                            s._attr_native_unit_of_measurement or sensor_map[s._sensor_type][1],
+                        )
+                        for s in measurements
+                        if s.entity_id and s._sensor_type in sensor_map
+                    }
+                    if entity_id_map:
+                        hass.async_create_task(
+                            _write_batch_to_influxdb(hass, batch_points, entity_id_map)
+                        )
 
                 # Air Monitor MQTT §2.2: type 18 acknowledges the history upload by ID.
                 message_id = payload.get("id")
@@ -778,38 +816,8 @@ async def async_setup_entry(
             # Type 12 and other standard sensor data
             live_state["last_realtime_rx"] = current_timestamp
             for data in sensor_data:
-                battery_charging = None
-                battery_status = None
-                if SENSOR_BATTERY in data:
-                    battery_data = data[SENSOR_BATTERY]
-                    if isinstance(battery_data, dict):
-                        battery_status = battery_data.get("status")
-                        if battery_status is not None:
-                            battery_charging = (battery_status == 1)
-
-                if battery_status is not None and battery_state.hass:
-                    battery_state.update_battery_state(battery_status)
-
-                for sensor in sensors[5:]:
-                    if not sensor.hass:
-                        continue
-                    if sensor._sensor_type in data:
-                        s_data = data[sensor._sensor_type]
-                        if isinstance(s_data, dict):
-                            value = s_data.get("value")
-                            status = s_data.get("status")
-                            if sensor._sensor_type in [SENSOR_PM10, SENSOR_PM25] and value == 99999:
-                                sensor.set_unavailable()
-                            elif value is not None:
-                                sensor.update_from_latest_data(value)
-                                if sensor._sensor_type == SENSOR_BATTERY and battery_charging is not None:
-                                    sensor.update_battery_charging(battery_charging)
-                        else:
-                            value = s_data
-                            if value is not None:
-                                sensor.update_from_latest_data(value)
-                                if sensor._sensor_type == SENSOR_BATTERY and battery_charging is not None:
-                                    sensor.update_battery_charging(battery_charging)
+                if isinstance(data, dict):
+                    _update_json_sensors(data, realtime=True)
 
         except json.JSONDecodeError:
             _LOGGER.error("Invalid JSON in MQTT message: %s", message.payload)
@@ -1320,6 +1328,11 @@ class QingpingDeviceSensor(CoordinatorEntity, SensorEntity):
                     # Convert VOC index to mg/m³ (this is an approximate conversion)
                     etvoc_value = (math.log(501-etvoc_value) - 6.24) * -2215.4
                     etvoc_value = (etvoc_value*4.5*10 + 5) / 10 / 1000
+                    if self._config_entry.data.get(CONF_MODEL) == "CGS2":
+                        lower, upper = _CGS2_ETVOC_MG_M3
+                        if not lower <= etvoc_value <= upper:
+                            self.set_unavailable()
+                            return
                     etvoc_value = round(etvoc_value, 3)
                 self._attr_native_value = etvoc_value
                 # Set unit to None if "index" is selected (no unit), otherwise use the unit
@@ -1437,6 +1450,10 @@ class QingpingDeviceSensor(CoordinatorEntity, SensorEntity):
         status_sensor = next((sensor for sensor in sensors if isinstance(sensor, QingpingDeviceStatusSensor)), None)
         is_online = status_sensor.native_value == "online" if status_sensor else False
         
+        model = self._config_entry.data.get(CONF_MODEL)
+        if self._sensor_type in _JSON_RANGES.get(model, {}):
+            return is_online and not self._is_unavailable
+
         # For PM sensors, also check if they are disabled
         if self._sensor_type in [SENSOR_PM10, SENSOR_PM25]:
             return is_online and not self._is_unavailable
